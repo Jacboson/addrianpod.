@@ -1,4 +1,4 @@
-"""Hardware click-wheel OS state machine for addrianpod."""
+"""Hardware click-wheel OS state machine for addrianpod desktop."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import random
 import threading
 from typing import Any, Optional
 
-from python_app.library_store import LibraryStore, TrackRecord
+from app.settings import SettingsManager
+from app.storage import LibraryStore, TrackRecord
 
 
 BACKLIGHT_THEMES = ("sakura", "lavender", "sky")
@@ -16,25 +17,35 @@ REPEAT_MODES = ("off", "all", "one")
 class IPodOS:
     """Exclusive click-wheel hardware navigation state machine."""
 
-    def __init__(self, store: LibraryStore) -> None:
+    def __init__(self, store: LibraryStore, settings: SettingsManager) -> None:
         self.store = store
+        self.settings = settings
         self._lock = threading.RLock()
-        settings = self.store.get_settings()
 
         self.screen: str = "main"  # 'main' | 'songs' | 'nowPlaying' | 'settings' | 'about'
         self.menu_index: int = 0
         self.songs_index: int = 0
         self.settings_index: int = 0
-        self.current_track_id: Optional[str] = None
+        self.current_track_id: Optional[str] = settings.get("current_track_id")
         self.is_playing: bool = False
         self.current_time: float = 0.0
         self.duration: float = 0.0
         self.wheel_mode: str = "volume"  # 'volume' | 'scrub'
-        self.volume: float = max(0.0, min(1.0, float(settings["volume"])))
-        self.clicker_sound: bool = bool(settings["clicker_sound"])
-        self.backlight_theme: str = str(settings["backlight_theme"])
-        self.shuffle: bool = bool(settings["shuffle"])
-        self.repeat: str = str(settings["repeat"])
+        self.volume: float = max(0.0, min(1.0, float(settings.get("volume", 0.78))))
+        self.clicker_sound: bool = bool(settings.get("clicker_sound", True))
+        self.backlight_theme: str = str(settings.get("backlight_theme", "sakura"))
+        self.shuffle: bool = bool(settings.get("shuffle", False))
+        self.repeat: str = str(settings.get("repeat", "all"))
+
+        tracks = self._tracks()
+        idx = self._current_track_index(tracks)
+        if idx != -1:
+            self.songs_index = idx
+            self.duration = tracks[idx].duration
+        elif tracks:
+            self.current_track_id = tracks[0].id
+            self.duration = tracks[0].duration
+            self.settings.set("current_track_id", self.current_track_id)
 
     def _tracks(self) -> list[TrackRecord]:
         return self.store.list_tracks()
@@ -67,24 +78,28 @@ class IPodOS:
                 self.current_time = 0.0
                 self.duration = 0.0
                 self.songs_index = 0
+                self.settings.set("current_track_id", None)
                 return
             if newly_added_id:
                 self.songs_index = max(0, len(tracks) - 1)
                 if self.current_track_id is None:
                     self.current_track_id = newly_added_id
                     self.duration = tracks[-1].duration
+                    self.settings.set("current_track_id", newly_added_id)
             elif self._current_track_index(tracks) == -1:
                 self.current_track_id = tracks[0].id
                 self.is_playing = False
                 self.current_time = 0.0
                 self.duration = tracks[0].duration
                 self.songs_index = min(self.songs_index, len(tracks) - 1)
+                self.settings.set("current_track_id", self.current_track_id)
 
     def _select_next_track(self, direction: int, auto_advance: bool = False) -> Optional[TrackRecord]:
         tracks = self._tracks()
         if not tracks:
             self.current_track_id = None
             self.is_playing = False
+            self.settings.set("current_track_id", None)
             return None
 
         idx = self._current_track_index(tracks)
@@ -116,6 +131,7 @@ class IPodOS:
         self.current_time = 0.0
         self.duration = chosen.duration
         self.is_playing = True
+        self.settings.set("current_track_id", chosen.id)
         return chosen
 
     def handle_wheel(
@@ -151,6 +167,7 @@ class IPodOS:
                         self.duration = target.duration
                         self.current_time = 0.0
                         self.is_playing = True
+                        self.settings.set("current_track_id", target.id)
                         effect = {
                             "type": "play_track",
                             "trackId": target.id,
@@ -219,9 +236,10 @@ class IPodOS:
                     elif item == "Shuffle Songs":
                         if tracks:
                             self.shuffle = True
-                            self.store.update_setting("shuffle", True)
+                            self.settings.set("shuffle", True)
                             chosen = tracks[random.randrange(len(tracks))]
                             self.current_track_id = chosen.id
+                            self.settings.set("current_track_id", chosen.id)
                             self.current_time = 0.0
                             self.duration = chosen.duration
                             self.is_playing = True
@@ -243,6 +261,7 @@ class IPodOS:
                         idx = max(0, min(self.songs_index, len(tracks) - 1))
                         chosen = tracks[idx]
                         self.current_track_id = chosen.id
+                        self.settings.set("current_track_id", chosen.id)
                         self.current_time = 0.0
                         self.duration = chosen.duration
                         self.is_playing = True
@@ -261,18 +280,18 @@ class IPodOS:
                     selected = items[self.settings_index]["id"]
                     if selected == "clicker":
                         self.clicker_sound = not self.clicker_sound
-                        self.store.update_setting("clicker_sound", self.clicker_sound)
+                        self.settings.set("clicker_sound", self.clicker_sound)
                     elif selected == "theme":
                         cur = BACKLIGHT_THEMES.index(self.backlight_theme) if self.backlight_theme in BACKLIGHT_THEMES else 0
                         self.backlight_theme = BACKLIGHT_THEMES[(cur + 1) % len(BACKLIGHT_THEMES)]
-                        self.store.update_setting("backlight_theme", self.backlight_theme)
+                        self.settings.set("backlight_theme", self.backlight_theme)
                     elif selected == "shuffle":
                         self.shuffle = not self.shuffle
-                        self.store.update_setting("shuffle", self.shuffle)
+                        self.settings.set("shuffle", self.shuffle)
                     elif selected == "repeat":
                         cur = REPEAT_MODES.index(self.repeat) if self.repeat in REPEAT_MODES else 0
                         self.repeat = REPEAT_MODES[(cur + 1) % len(REPEAT_MODES)]
-                        self.store.update_setting("repeat", self.repeat)
+                        self.settings.set("repeat", self.repeat)
                     effect["click"] = self.clicker_sound
 
                 elif self.screen == "about":
@@ -292,7 +311,7 @@ class IPodOS:
                 elif self.screen == "nowPlaying":
                     if self.wheel_mode == "volume":
                         self.volume = round(max(0.0, min(1.0, self.volume + step * 0.04)), 2)
-                        self.store.update_setting("volume", self.volume)
+                        self.settings.set("volume", self.volume)
                         effect = {
                             "type": "set_volume",
                             "volume": self.volume,
@@ -322,9 +341,6 @@ class IPodOS:
                 else:
                     effect = {"type": "stop", "click": False}
 
-            elif action == "SYNC_TIME":
-                effect["click"] = False
-
             return {
                 "osState": self.serialize_state(),
                 "effect": effect,
@@ -337,7 +353,7 @@ class IPodOS:
             current_track = None
             idx = self._current_track_index(tracks)
             if idx != -1:
-                current_track = tracks[idx].to_api_dict()
+                current_track = tracks[idx].to_dict()
 
             return {
                 "screen": self.screen,

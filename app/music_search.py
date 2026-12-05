@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 import json
 import os
 import re
@@ -16,7 +16,12 @@ from typing import Any, Optional
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-from python_app.audio_inspector import detect_image_mime, inspect_audio_bytes
+from app.audio_inspector import (
+    detect_image_mime,
+    inspect_audio_bytes,
+    probe_with_ffprobe,
+    subprocess_hidden_kwargs,
+)
 
 
 USER_AGENT = (
@@ -313,14 +318,14 @@ def _get_soundcloud_client_id(force_refresh: bool = False) -> Optional[str]:
             return _SC_CLIENT_ID
 
         try:
-            html = _http_get_bytes(
+            html_page = _http_get_bytes(
                 "https://soundcloud.com/search/sounds?q=music",
                 timeout=8.0,
             ).decode("utf-8", errors="ignore")
-            scripts = re.findall(r'https://a-v2\.sndcdn\.com/assets/[^"\'<> ]+\.js', html)
+            scripts = re.findall(r'https://a-v2\.sndcdn\.com/assets/[^"\'<> ]+\.js', html_page)
             for script_url in reversed(scripts[-6:]):
-                js = _http_get_bytes(script_url, timeout=8.0).decode("utf-8", errors="ignore")
-                match = re.search(r'client_id:"([a-zA-Z0-9]{32})"', js)
+                js_src = _http_get_bytes(script_url, timeout=8.0).decode("utf-8", errors="ignore")
+                match = re.search(r'client_id:"([a-zA-Z0-9]{32})"', js_src)
                 if match:
                     _SC_CLIENT_ID = match.group(1)
                     _SC_CLIENT_ID_TS = time.time()
@@ -334,7 +339,6 @@ def _pick_soundcloud_transcoding(item: dict[str, Any]) -> Optional[dict[str, Any
     transcodings = item.get("media", {}).get("transcodings", [])
     if not transcodings:
         return None
-    # Prefer progressive MP3, then AAC 160k HLS, then MP3 HLS, then anything HLS
     ranked = sorted(
         transcodings,
         key=lambda t: (
@@ -494,7 +498,6 @@ def search_music(query: str, source: str = "all") -> dict[str, Any]:
         combined = _interleave([it_res, sc_res, dz_res])
         return {"results": [i.to_dict() for i in combined], "spotifyConfigured": spotify_ok}
 
-    # Default 'all': YouTube + Spotify (when configured) + Catalog (Apple Music, SoundCloud, Deezer)
     with ThreadPoolExecutor(max_workers=5) as pool:
         f_yt = pool.submit(_search_youtube, cleaned, 8)
         f_sp = pool.submit(_search_spotify, cleaned, 8) if spotify_ok else None
@@ -547,7 +550,6 @@ def _download_soundcloud_transcoding(transcoding_url: str) -> tuple[bytes, str]:
         audio_bytes = _http_get_bytes(stream_url, timeout=25.0)
         return audio_bytes, "track.mp3"
 
-    # HLS m3u8 -> cleanly remux to M4A or MP3 via ffmpeg
     with tempfile.TemporaryDirectory() as tmp:
         out_m4a = os.path.join(tmp, "track.m4a")
         res = subprocess.run(
@@ -555,6 +557,7 @@ def _download_soundcloud_transcoding(transcoding_url: str) -> tuple[bytes, str]:
             capture_output=True,
             text=True,
             timeout=35,
+            **subprocess_hidden_kwargs(),
         )
         if res.returncode == 0 and os.path.exists(out_m4a) and os.path.getsize(out_m4a) > 8192:
             with open(out_m4a, "rb") as f:
@@ -566,6 +569,7 @@ def _download_soundcloud_transcoding(transcoding_url: str) -> tuple[bytes, str]:
             capture_output=True,
             text=True,
             timeout=35,
+            **subprocess_hidden_kwargs(),
         )
         if res2.returncode == 0 and os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 8192:
             with open(out_mp3, "rb") as f:
@@ -594,7 +598,6 @@ def _score_candidate(
     all_overlap = len(req_tokens & cand_tokens) / max(1, len(req_tokens))
     score = song_overlap * 0.65 + all_overlap * 0.35
 
-    # Penalize remixes / slowed / nightcore unless explicitly requested
     for kw in PENALTY_KEYWORDS:
         if kw in cand_tokens and kw not in req_tokens:
             score -= 0.28
@@ -694,46 +697,6 @@ def _find_audius_audio(
     return None
 
 
-def _probe_audio_metadata(audio_bytes: bytes, ext: str) -> tuple[float, int, int]:
-    """Use ffprobe to read exact duration, sample_rate, and channels for M4A/MP3."""
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, f"probe{ext}")
-        with open(path, "wb") as f:
-            f.write(audio_bytes)
-        try:
-            res = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "quiet",
-                    "-print_format",
-                    "json",
-                    "-show_format",
-                    "-show_streams",
-                    path,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
-            if res.returncode == 0:
-                info = json.loads(res.stdout)
-                dur = float(info.get("format", {}).get("duration", 0) or 0)
-                sr = 44100
-                ch = 2
-                for st in info.get("streams", []):
-                    if st.get("codec_type") == "audio":
-                        sr = int(st.get("sample_rate") or 44100)
-                        ch = int(st.get("channels") or 2)
-                        if dur <= 0 and st.get("duration"):
-                            dur = float(st["duration"])
-                        break
-                return round(dur, 3), sr, ch
-        except Exception:
-            pass
-    return 0.0, 44100, 2
-
-
 def resolve_and_download_track(item: dict[str, Any]) -> dict[str, Any]:
     """Resolve and download audio + cover art for a selected search track."""
     song_name = str(item.get("song_name") or item.get("songName") or "Untitled Track").strip()
@@ -744,7 +707,6 @@ def resolve_and_download_track(item: dict[str, Any]) -> dict[str, Any]:
     preview_url = item.get("preview_url") or item.get("previewUrl")
     sc_transcoding_url = item.get("soundcloud_transcoding_url") or item.get("soundcloudTranscodingUrl")
 
-    # 1. Fetch Cover Art if provided
     cover_bytes: Optional[bytes] = None
     cover_mime = ""
     if cover_url:
@@ -756,7 +718,6 @@ def resolve_and_download_track(item: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             cover_bytes = None
 
-    # 2. Resolve playable audio bytes
     audio_bytes: Optional[bytes] = None
     filename = "track.m4a"
     fallback_mime = "audio/mp4"
@@ -767,7 +728,6 @@ def resolve_and_download_track(item: dict[str, Any]) -> dict[str, Any]:
         fallback_mime = "audio/mpeg" if filename.endswith(".mp3") else "audio/mp4"
         audio_kind = "full"
     else:
-        # Try matching full-length playable track via SoundCloud -> Audius first
         sc_match = _find_best_soundcloud_audio(song_name, artist_name, target_duration)
         if sc_match:
             audio_bytes, filename, _ = sc_match
@@ -780,7 +740,6 @@ def resolve_and_download_track(item: dict[str, Any]) -> dict[str, Any]:
                 fallback_mime = "audio/mpeg"
                 audio_kind = "full"
 
-    # 3. Fallback to official studio preview (Spotify / Apple Music / Deezer) if no clean full track
     if audio_bytes is None:
         resolved_preview = preview_url
         if not resolved_preview:
@@ -815,7 +774,7 @@ def resolve_and_download_track(item: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError(f"Could not find a playable audio stream for '{song_name}'")
 
     ext = os.path.splitext(filename)[1] or ".m4a"
-    probed_dur, probed_sr, probed_ch = _probe_audio_metadata(audio_bytes, ext)
+    probed_dur, probed_sr, probed_ch = probe_with_ffprobe(audio_bytes, ext)
 
     inspection = inspect_audio_bytes(
         audio_bytes,

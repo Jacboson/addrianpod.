@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import io
+import json
 import math
 import os
 import struct
+import subprocess
+import tempfile
 import wave
 from typing import Optional
 
@@ -39,6 +42,13 @@ EXTENSION_MIME_MAP: dict[str, tuple[str, str]] = {
 }
 
 
+def subprocess_hidden_kwargs() -> dict[str, object]:
+    """Prevent console windows from flashing when spawning ffmpeg/ffprobe on Windows."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def _parse_ieee80(data: bytes) -> float:
     """Decode an 80-bit IEEE 754 extended float (used in AIFF COMM chunks)."""
     if len(data) < 10:
@@ -56,15 +66,12 @@ def _parse_ieee80(data: bytes) -> float:
 def _inspect_flac(data: bytes) -> Optional[AudioInspection]:
     if len(data) < 42 or data[:4] != b"fLaC":
         return None
-    # First metadata block must be STREAMINFO (type 0)
-    block_header = data[4]
-    block_type = block_header & 0x7F
+    block_type = data[4] & 0x7F
     if block_type != 0:
         return None
     streaminfo = data[8:42]
     if len(streaminfo) < 34:
         return None
-    # Bytes 10..17 in STREAMINFO hold sample_rate (20b), channels-1 (3b), bps-1 (5b), total_samples (36b)
     packed = int.from_bytes(streaminfo[10:18], "big")
     sample_rate = (packed >> 44) & 0xFFFFF
     channels = ((packed >> 41) & 0x7) + 1
@@ -100,7 +107,6 @@ def _inspect_wav(data: bytes) -> Optional[AudioInspection]:
                 duration=round(duration, 3),
             )
     except Exception:
-        # Fallback chunk walk for 24-bit/32-bit extensible WAVE headers
         pos = 12
         sample_rate = 44100
         bit_depth = 16
@@ -199,9 +205,9 @@ def _inspect_mp3(data: bytes) -> Optional[AudioInspection]:
         )
         offset = 10 + tag_size
     sr_table = {
-        3: [44100, 48000, 32000],  # MPEG 1
-        2: [22050, 24000, 16000],  # MPEG 2
-        0: [11025, 12000, 8000],   # MPEG 2.5
+        3: [44100, 48000, 32000],
+        2: [22050, 24000, 16000],
+        0: [11025, 12000, 8000],
     }
     search_limit = min(len(data) - 4, offset + 16384)
     for i in range(max(0, offset), max(0, search_limit)):
@@ -231,7 +237,6 @@ def _inspect_mp4_alac(data: bytes) -> Optional[AudioInspection]:
     bit_depth = 24 if is_alac else 16
     alac_idx = data.find(b"alac")
     if alac_idx != -1 and alac_idx + 28 <= len(data):
-        # ALAC magic cookie often includes bit depth & sample rate
         for probe in range(alac_idx + 4, min(len(data) - 12, alac_idx + 64)):
             maybe_sr = struct.unpack(">I", data[probe : probe + 4])[0]
             if maybe_sr in (44100, 48000, 88200, 96000, 176400, 192000):
@@ -245,6 +250,47 @@ def _inspect_mp4_alac(data: bytes) -> Optional[AudioInspection]:
         channels=2,
         duration=0.0,
     )
+
+
+def probe_with_ffprobe(audio_bytes: bytes, ext: str) -> tuple[float, int, int]:
+    """Use ffprobe when available to read exact duration, sample rate, and channels."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, f"probe{ext}")
+        with open(path, "wb") as f:
+            f.write(audio_bytes)
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "quiet",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                    path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                **subprocess_hidden_kwargs(),
+            )
+            if res.returncode == 0:
+                info = json.loads(res.stdout)
+                dur = float(info.get("format", {}).get("duration", 0) or 0)
+                sr = 44100
+                ch = 2
+                for st in info.get("streams", []):
+                    if st.get("codec_type") == "audio":
+                        sr = int(st.get("sample_rate") or 44100)
+                        ch = int(st.get("channels") or 2)
+                        if dur <= 0 and st.get("duration"):
+                            dur = float(st["duration"])
+                        break
+                return round(dur, 3), sr, ch
+        except Exception:
+            pass
+    return 0.0, 44100, 2
 
 
 def inspect_audio_bytes(
@@ -262,20 +308,31 @@ def inspect_audio_bytes(
         or _inspect_mp4_alac(data)
         or _inspect_mp3(data)
     )
+
+    ext = os.path.splitext(filename.lower())[1] or ".bin"
     if inspected is not None:
-        if inspected.duration <= 0.0 and fallback_duration > 0.0:
-            inspected.duration = round(fallback_duration, 3)
+        if inspected.duration <= 0.0:
+            if fallback_duration > 0.0:
+                inspected.duration = round(fallback_duration, 3)
+            else:
+                dur, sr, ch = probe_with_ffprobe(data, ext)
+                if dur > 0:
+                    inspected.duration = dur
+                if sr > 0 and inspected.sample_rate <= 0:
+                    inspected.sample_rate = sr
+                if ch > 0:
+                    inspected.channels = ch
         return inspected
 
-    ext = os.path.splitext(filename.lower())[1]
     fmt, mime = EXTENSION_MIME_MAP.get(ext, ("AUDIO", fallback_mime or "application/octet-stream"))
+    dur, sr, ch = probe_with_ffprobe(data, ext)
     return AudioInspection(
         format_label=fmt,
         mime_type=mime,
-        sample_rate=44100,
+        sample_rate=sr or 44100,
         bit_depth=16,
-        channels=2,
-        duration=round(max(0.0, fallback_duration), 3),
+        channels=ch or 2,
+        duration=round(max(0.0, dur if dur > 0 else fallback_duration), 3),
     )
 
 

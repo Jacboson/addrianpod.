@@ -1,8 +1,8 @@
-"""SQLite and local media storage for addrianpod."""
+"""SQLite and local music/ directory storage for addrianpod desktop."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
 import sqlite3
@@ -10,6 +10,8 @@ import threading
 import time
 from typing import Any, Optional
 import uuid
+
+from app.settings import DATA_DIR, MUSIC_DIR
 
 
 @dataclass
@@ -28,24 +30,26 @@ class TrackRecord:
     cover_mime: str
     file_size: int
     created_at: float
+    audio_path: str = ""
+    cover_path: Optional[str] = None
 
-    def to_api_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
-        payload["audio_url"] = f"/api/tracks/{self.id}/audio"
-        payload["cover_url"] = f"/api/tracks/{self.id}/cover" if self.has_cover else None
-        return payload
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 class LibraryStore:
-    """Thread-safe SQLite + filesystem media store."""
+    """Thread-safe SQLite + local filesystem media store."""
 
-    def __init__(self, data_dir: Optional[str] = None) -> None:
-        base_dir = Path(data_dir or os.environ.get("ADDRIANPOD_DATA_DIR", "data")).resolve()
-        self.base_dir = base_dir
-        self.media_dir = base_dir / "media"
-        self.db_path = base_dir / "addrianpod.db"
+    def __init__(
+        self,
+        data_dir: Optional[Path] = None,
+        music_dir: Optional[Path] = None,
+    ) -> None:
+        self.base_dir = Path(data_dir or DATA_DIR).resolve()
+        self.music_dir = Path(music_dir or MUSIC_DIR).resolve()
+        self.db_path = self.base_dir / "addrianpod.db"
         self.base_dir.mkdir(parents=True, exist_ok=True)
-        self.media_dir.mkdir(parents=True, exist_ok=True)
+        self.music_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._init_db()
 
@@ -84,18 +88,6 @@ class LibraryStore:
                     );
                     """
                 )
-                defaults = {
-                    "clicker_sound": "1",
-                    "backlight_theme": "sakura",
-                    "volume": "0.78",
-                    "shuffle": "0",
-                    "repeat": "all",
-                }
-                for k, v in defaults.items():
-                    conn.execute(
-                        "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
-                        (k, v),
-                    )
                 conn.commit()
             finally:
                 conn.close()
@@ -118,6 +110,8 @@ class LibraryStore:
             cover_mime=row["cover_mime"] or "",
             file_size=int(row["file_size"]),
             created_at=float(row["created_at"]),
+            audio_path=row["audio_path"],
+            cover_path=cover_path if has_cover else None,
         )
 
     def list_tracks(self) -> list[TrackRecord]:
@@ -142,25 +136,6 @@ class LibraryStore:
             finally:
                 conn.close()
 
-    def get_track_paths(self, track_id: str) -> Optional[tuple[str, str, Optional[str], str]]:
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT audio_path, mime_type, cover_path, cover_mime FROM tracks WHERE id = ?",
-                    (track_id,),
-                ).fetchone()
-                if not row:
-                    return None
-                return (
-                    row["audio_path"],
-                    row["mime_type"],
-                    row["cover_path"],
-                    row["cover_mime"] or "image/png",
-                )
-            finally:
-                conn.close()
-
     def add_track(
         self,
         *,
@@ -179,7 +154,7 @@ class LibraryStore:
     ) -> TrackRecord:
         track_id = uuid.uuid4().hex[:12]
         ext = os.path.splitext(filename)[1] or ".bin"
-        audio_path = str(self.media_dir / f"{track_id}_audio{ext}")
+        audio_path = str(self.music_dir / f"{track_id}_audio{ext}")
         with open(audio_path, "wb") as f:
             f.write(audio_bytes)
 
@@ -192,7 +167,7 @@ class LibraryStore:
                 cover_ext = ".webp"
             elif cover_mime == "image/gif":
                 cover_ext = ".gif"
-            cover_path = str(self.media_dir / f"{track_id}_cover{cover_ext}")
+            cover_path = str(self.music_dir / f"{track_id}_cover{cover_ext}")
             with open(cover_path, "wb") as f:
                 f.write(cover_bytes)
 
@@ -246,6 +221,8 @@ class LibraryStore:
             cover_mime=cover_mime,
             file_size=file_size,
             created_at=created_at,
+            audio_path=audio_path,
+            cover_path=cover_path,
         )
 
     def delete_track(self, track_id: str) -> bool:
@@ -270,35 +247,3 @@ class LibraryStore:
                 except OSError:
                     pass
         return True
-
-    def get_settings(self) -> dict[str, Any]:
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute("SELECT key, value FROM settings").fetchall()
-                raw = {r["key"]: r["value"] for r in rows}
-                return {
-                    "clicker_sound": raw.get("clicker_sound", "1") == "1",
-                    "backlight_theme": raw.get("backlight_theme", "sakura"),
-                    "volume": float(raw.get("volume", "0.78")),
-                    "shuffle": raw.get("shuffle", "0") == "1",
-                    "repeat": raw.get("repeat", "all"),
-                }
-            finally:
-                conn.close()
-
-    def update_setting(self, key: str, value: Any) -> dict[str, Any]:
-        serialized = str(value)
-        if isinstance(value, bool):
-            serialized = "1" if value else "0"
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute(
-                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                    (key, serialized),
-                )
-                conn.commit()
-            finally:
-                conn.close()
-        return self.get_settings()

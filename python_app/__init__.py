@@ -1,1 +1,0 @@
-"""addrianpod Python core package."""
