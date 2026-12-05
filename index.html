@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>addrianpod — Y2K High-Res 3D Music Player</title>
+    <meta
+      name="description"
+      content="An interactive 3D pink Y2K music player with click-wheel hardware navigation, high-resolution audio playback, and offline PWA support."
+    />
+    <meta property="og:title" content="addrianpod — Y2K High-Res 3D Music Player" />
+    <meta
+      property="og:description"
+      content="An interactive 3D pink Y2K music player with click-wheel hardware navigation, high-resolution audio playback, and offline PWA support."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#FAF8FB" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="addrianpod" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Silkscreen:wght@400;700&family=VT323&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "/static/vendor/three/build/three.module.js",
+          "three/addons/": "/static/vendor/three/examples/jsm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root">
+      <main class="relative h-screen w-screen overflow-hidden bg-[#1B1320] select-none"></main>
+    </div>
+
+    <script type="module">
+      import * as THREE from "three";
+      import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+      import { RectAreaLightUniformsLib } from "three/addons/lights/RectAreaLightUniformsLib.js";
+      import { loadPyodide } from "/static/vendor/pyodide/pyodide.mjs";
+
+      window.THREE = THREE;
+      window.THREE_ADDONS = { RoomEnvironment, RectAreaLightUniformsLib };
+
+      if ("serviceWorker" in navigator) {
+        window.addEventListener("load", () => {
+          navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+        });
+      }
+
+      const CLIENT_MODULES = [
+        "__init__.py",
+        "interop.py",
+        "icons.py",
+        "lcd_renderer.py",
+        "ipod_scene.py",
+        "offline_cache.py",
+        "audio_engine.py",
+        "main.py"
+      ];
+
+      async function bootAddrianPod() {
+        const pyodide = await loadPyodide({ indexURL: "/static/vendor/pyodide/" });
+        pyodide.FS.mkdirTree("/app/python_client");
+
+        const sources = await Promise.all(
+          CLIENT_MODULES.map(async (name) => {
+            const resp = await fetch(`/python_client/${name}`);
+            if (!resp.ok) {
+              throw new Error(`Failed to fetch /python_client/${name}`);
+            }
+            return [name, await resp.text()];
+          })
+        );
+
+        for (const [name, code] of sources) {
+          pyodide.FS.writeFile(`/app/python_client/${name}`, code, { encoding: "utf8" });
+        }
+
+        await pyodide.runPythonAsync(`
+import sys
+if "/app" not in sys.path:
+    sys.path.insert(0, "/app")
+from python_client.main import start
+start()
+        `);
+      }
+
+      bootAddrianPod().catch((err) => {
+        console.error("Failed to boot Python runtime:", err);
+      });
+    </script>
+  </body>
+</html>
