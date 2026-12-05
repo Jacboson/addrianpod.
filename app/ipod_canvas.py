@@ -6,10 +6,15 @@ import math
 import time
 import tkinter as tk
 from typing import Any, Callable, Optional
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageTk
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageTk
 
 from app.lcd_renderer import Y2KLcdRenderer
 from app.settings import BACKDROP_PATHS, font_path
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None
 
 
 DEFAULT_ZOOM_Z = 7.1
@@ -62,12 +67,36 @@ def _damp(current: float, target: float, lambd: float, dt: float) -> float:
     return target + (current - target) * math.exp(-lambd * dt)
 
 
+def _rounded_rect_perimeter(
+    hw: float,
+    hh: float,
+    radius: float,
+    steps_per_corner: int = 7,
+) -> list[tuple[float, float]]:
+    """Sample ordered clockwise 2D points along a rounded rectangle silhouette."""
+    r = min(radius, hw * 0.45, hh * 0.45)
+    corners = [
+        (-hw + r, hh - r, math.pi, math.pi * 0.5),          # Top-left
+        (hw - r, hh - r, math.pi * 0.5, 0.0),               # Top-right
+        (hw - r, -hh + r, 0.0, -math.pi * 0.5),             # Bottom-right
+        (-hw + r, -hh + r, -math.pi * 0.5, -math.pi),       # Bottom-left
+    ]
+    pts: list[tuple[float, float]] = []
+    for cx, cy, a0, a1 in corners:
+        for i in range(steps_per_corner + 1):
+            t = i / steps_per_corner
+            ang = a0 + (a1 - a0) * t
+            pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    return pts
+
+
 class IPodCanvasView:
     """Renders the panning backdrop + 3D-projected addrianpod with real interactive click wheel."""
 
     # Normalized body dimensions matching the Three.js model proportions
     BODY_W = 2.42
     BODY_H = 4.06
+    CORNER_R = 0.27
     WHEEL_CENTER_Y = -0.84
     WHEEL_OUTER_R = 0.84
     WHEEL_INNER_R = 0.30
@@ -133,8 +162,11 @@ class IPodCanvasView:
         self._raw_backdrops: dict[str, Image.Image] = {}
         self._scaled_backdrops: dict[tuple[str, int, int], Image.Image] = {}
 
+        self._perimeter = _rounded_rect_perimeter(self.BODY_W * 0.5, self.BODY_H * 0.5, self.CORNER_R, 7)
         self._front_tex = self._build_front_shell_texture()
         self._back_tex = self._build_backplate_texture()
+        self._shadow_tex = self._build_shadow_texture()
+        self._lcd_sheen = self._build_lcd_sheen_overlay()
         self._photo_ref: Optional[ImageTk.PhotoImage] = None
         self._canvas_img_id: Optional[int] = None
 
@@ -159,7 +191,6 @@ class IPodCanvasView:
         raw = self._raw_backdrops.get(self.active_backdrop)
         if raw is None:
             return None
-        # Render slightly larger than viewport so smooth panning stays inside the image
         target_w = max(w + 180, int(w * 1.18))
         target_h = max(h + 120, int(h * 1.18))
         key = (self.active_backdrop, target_w, target_h)
@@ -172,134 +203,258 @@ class IPodCanvasView:
         nw = int(round(rw * scale))
         nh = int(round(rh * scale))
         resized = raw.resize((nw, nh), Image.Resampling.BILINEAR)
-        # Keep only the most recent 4 cached sizes
         if len(self._scaled_backdrops) >= 4:
             self._scaled_backdrops.clear()
         self._scaled_backdrops[key] = resized
         return resized
 
-    def _build_front_shell_texture(self) -> Image.Image:
-        """Pre-render the darker roseberry-pink shell, chrome bezel, and dusty-rose click wheel."""
-        w, h = 484, 812
+    def _build_shadow_texture(self) -> Image.Image:
+        """Pre-render a soft Gaussian rounded drop-shadow sprite with generous blur padding."""
+        pad = 44
+        w, h = 484 + pad * 2, 812 + pad * 2
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle(
+            (pad + 6, pad + 6, w - pad - 7, h - pad - 7),
+            radius=58,
+            fill=(18, 6, 22, 125),
+        )
+        return img.filter(ImageFilter.GaussianBlur(radius=22))
 
-        # Roseberry-pink brushed aluminum body (#C44D80)
-        draw.rounded_rectangle((4, 4, w - 5, h - 5), radius=54, fill=(196, 77, 128, 255), outline=(146, 44, 91, 255), width=3)
-        # Subtle vertical metallic sheen bands
-        for x in range(18, w - 18, 4):
-            alpha = 12 if (x // 4) % 2 == 0 else 4
-            draw.line((x, 22, x, h - 22), fill=(255, 224, 240, alpha), width=2)
-        draw.rounded_rectangle((8, 8, w - 9, h - 9), radius=50, outline=(244, 158, 198, 130), width=2)
+    def _build_lcd_sheen_overlay(self) -> Image.Image:
+        """Subtle diagonal acrylic glass reflection across the LCD window."""
+        sheen = Image.new("RGBA", (392, 294), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(sheen)
+        sd.polygon([(0, 0), (240, 0), (68, 294), (0, 294)], fill=(255, 255, 255, 22))
+        sd.polygon([(0, 0), (145, 0), (0, 195)], fill=(255, 255, 255, 14))
+        return sheen
 
-        # Chrome outer trim around screen + dark-berry display bezel
-        # Screen center Y = 0.98 in world -> in 812px height (4.06 units => 200 px/unit):
-        # center_y_px = 406 - 0.98 * 200 = 210
-        scx, scy = w // 2, 210
-        trim_w, trim_h = 432, 332
-        bez_w, bez_h = 420, 320
+    def _build_front_shell_texture(self) -> Image.Image:
+        """Pre-render a 2x supersampled brushed roseberry-pink aluminum shell + satin click wheel."""
+        sw, sh = 968, 1624  # 2x supersampled for razor-sharp curves and typography
+
+        # 1. Brushed anodized roseberry-pink body with 3-point diagonal studio lighting
+        if np is not None:
+            yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            nx = xx / (sw - 1)
+            ny = yy / (sh - 1)
+
+            # Warm top-left key light + smooth berry gradient + subtle rim bounce
+            light = 1.10 - 0.24 * (0.55 * nx + 0.65 * ny)
+            edge_x = np.abs(nx - 0.5) * 2.0
+            edge_y = np.abs(ny - 0.5) * 2.0
+            chamfer = np.clip((np.maximum(edge_x, edge_y) - 0.86) / 0.14, 0.0, 1.0)
+            light = light - chamfer * 0.16
+
+            # Fine brushed vertical aluminum micro-grain (subtle ±3 RGB levels)
+            rng = np.random.default_rng(42)
+            col_grain = rng.normal(0.0, 2.2, size=(1, sw)).astype(np.float32)
+            micro_grain = rng.normal(0.0, 0.9, size=(sh, sw)).astype(np.float32)
+            grain = col_grain + micro_grain
+
+            # Roseberry aluminum base RGB (#C44A7E -> #9D2D5E)
+            r = np.clip(208.0 * light + grain, 0, 255)
+            g = np.clip(84.0 * (light * 0.96) + grain * 0.6, 0, 255)
+            b = np.clip(140.0 * (light * 0.98) + grain * 0.8, 0, 255)
+            rgba = np.stack([r, g, b, np.full_like(r, 255.0)], axis=-1).astype(np.uint8)
+            body_tex = Image.fromarray(rgba, mode="RGBA")
+        else:
+            body_tex = Image.new("RGBA", (sw, sh), (196, 77, 128, 255))
+
+        # Apply crisp rounded body alpha mask
+        body_mask = Image.new("L", (sw, sh), 0)
+        ImageDraw.Draw(body_mask).rounded_rectangle((6, 6, sw - 7, sh - 7), radius=108, fill=255)
+        img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        img.paste(body_tex, (0, 0), body_mask)
+
+        draw = ImageDraw.Draw(img)
+        # Outer dark berry chamfer + inner top-left specular rim highlight
+        draw.rounded_rectangle((6, 6, sw - 7, sh - 7), radius=108, outline=(120, 30, 72, 255), width=5)
+        draw.rounded_rectangle((12, 12, sw - 13, sh - 13), radius=103, outline=(250, 185, 215, 145), width=3)
+
+        # 2. Chrome outer trim + recessed smoked-plum display bezel
+        scx, scy = sw // 2, 420
+        trim_w, trim_h = 864, 664
+        bez_w, bez_h = 836, 636
+
+        # Chrome outer rim with subtle top sheen
         draw.rounded_rectangle(
             (scx - trim_w // 2, scy - trim_h // 2, scx + trim_w // 2, scy + trim_h // 2),
-            radius=26,
+            radius=52,
             fill=(226, 232, 240, 255),
-            outline=(248, 250, 252, 255),
-            width=3,
+            outline=(255, 255, 255, 235),
+            width=4,
         )
         draw.rounded_rectangle(
+            (scx - trim_w // 2 + 4, scy - trim_h // 2 + 4, scx + trim_w // 2 - 4, scy + trim_h // 2 - 4),
+            radius=48,
+            outline=(148, 163, 184, 175),
+            width=3,
+        )
+        # Dark-plum recessed screen pocket
+        draw.rounded_rectangle(
             (scx - bez_w // 2, scy - bez_h // 2, scx + bez_w // 2, scy + bez_h // 2),
-            radius=22,
-            fill=(46, 15, 36, 255),
+            radius=42,
+            fill=(38, 13, 30, 255),
+            outline=(22, 6, 18, 255),
+            width=4,
         )
 
-        # Click wheel assembly: center Y = -0.84 * 200 below middle => 406 + 168 = 574
-        wcx, wcy = w // 2, 574
-        outer_r = 168
-        inner_r = 60
+        # 3. Smooth satin dusty-rose click wheel (NumPy radial + directional lighting)
+        wcx, wcy = sw // 2, 1148
+        outer_r = 336
+        inner_r = 120
 
-        # Radial dusty-rose wheel gradient rings
-        for r in range(outer_r, inner_r - 1, -2):
-            t = (r - inner_r) / max(1, outer_r - inner_r)
-            if t < 0.62:
-                u = t / 0.62
-                c = (
-                    int(245 + (230 - 245) * u),
-                    int(208 + (170 - 208) * u),
-                    int(224 + (197 - 224) * u),
-                )
-            else:
-                u = (t - 0.62) / 0.38
-                c = (
-                    int(230 + (206 - 230) * u),
-                    int(170 + (127 - 170) * u),
-                    int(197 + (164 - 197) * u),
-                )
-            draw.ellipse((wcx - r, wcy - r, wcx + r, wcy + r), fill=c + (255,))
+        # Subtle recessed pocket shadow around wheel
+        draw.ellipse(
+            (wcx - outer_r - 6, wcy - outer_r - 6, wcx + outer_r + 6, wcy + outer_r + 6),
+            fill=(110, 28, 66, 175),
+        )
 
-        # Tactile concentric micro-grooves
-        for r in range(inner_r + 8, outer_r - 6, 6):
-            draw.ellipse((wcx - r, wcy - r, wcx + r, wcy + r), outline=(131, 24, 67, 22), width=1)
-        draw.ellipse((wcx - outer_r, wcy - outer_r, wcx + outer_r, wcy + outer_r), outline=(223, 122, 168, 255), width=4)
+        if np is not None:
+            wy, wx = np.mgrid[0 : outer_r * 2 + 2, 0 : outer_r * 2 + 2].astype(np.float32)
+            dx = wx - outer_r
+            dy = wy - outer_r
+            dist = np.sqrt(dx * dx + dy * dy)
+            t = np.clip((dist - inner_r) / max(1.0, outer_r - inner_r), 0.0, 1.0)
 
-        # Click wheel labels (#5B0C2E)
-        label_col = (91, 12, 46, 255)
-        menu_font = _load_ttf("Silkscreen-Bold.ttf", 19)
-        draw.text((wcx, wcy - 126), "MENU", font=menu_font, fill=label_col, anchor="mm")
+            # Smooth satin directional shade (lit top-left, shaded bottom-right)
+            dir_shade = 1.0 + (-0.06 * (dx / outer_r) - 0.08 * (dy / outer_r))
+            # Gentle crown profile across wheel surface (no striped rings!)
+            crown = np.sin(t * math.pi) * 10.0
+
+            wr = np.clip((246.0 - 34.0 * (t ** 1.15) + crown) * dir_shade, 0, 255)
+            wg = np.clip((210.0 - 76.0 * (t ** 1.10) + crown * 0.8) * dir_shade, 0, 255)
+            wb = np.clip((226.0 - 54.0 * (t ** 1.12) + crown * 0.9) * dir_shade, 0, 255)
+            alpha = np.where((dist <= outer_r) & (dist >= inner_r - 4), 255, 0).astype(np.uint8)
+            wheel_arr = np.stack([wr, wg, wb, alpha], axis=-1).astype(np.uint8)
+            wheel_img = Image.fromarray(wheel_arr, mode="RGBA")
+            img.alpha_composite(wheel_img, (wcx - outer_r, wcy - outer_r))
+        else:
+            draw.ellipse((wcx - outer_r, wcy - outer_r, wcx + outer_r, wcy + outer_r), fill=(230, 170, 197, 255))
+
+        # Crisp wheel outer bevel & highlight ring
+        draw.ellipse(
+            (wcx - outer_r, wcy - outer_r, wcx + outer_r, wcy + outer_r),
+            outline=(152, 46, 94, 220),
+            width=4,
+        )
+        draw.ellipse(
+            (wcx - outer_r + 4, wcy - outer_r + 4, wcx + outer_r - 4, wcy + outer_r - 4),
+            outline=(255, 234, 244, 110),
+            width=2,
+        )
+
+        # Click wheel labels (#580B2C) at 2x crispness
+        label_col = (88, 11, 44, 240)
+        menu_font = _load_ttf("Silkscreen-Bold.ttf", 38)
+        draw.text((wcx, wcy - 248), "MENU", font=menu_font, fill=label_col, anchor="mm")
 
         # Bottom Play/Pause glyph
-        py = wcy + 126
-        draw.polygon([(wcx - 14, py - 8), (wcx - 2, py), (wcx - 14, py + 8)], fill=label_col)
-        draw.rectangle((wcx + 3, py - 7, wcx + 7, py + 7), fill=label_col)
-        draw.rectangle((wcx + 11, py - 7, wcx + 15, py + 7), fill=label_col)
+        py = wcy + 248
+        draw.polygon([(wcx - 28, py - 16), (wcx - 4, py), (wcx - 28, py + 16)], fill=label_col)
+        draw.rectangle((wcx + 6, py - 14, wcx + 14, py + 14), fill=label_col)
+        draw.rectangle((wcx + 22, py - 14, wcx + 30, py + 14), fill=label_col)
 
         # Right Next glyph
-        rx = wcx + 126
-        draw.polygon([(rx - 14, wcy - 7), (rx - 4, wcy), (rx - 14, wcy + 7)], fill=label_col)
-        draw.polygon([(rx - 3, wcy - 7), (rx + 7, wcy), (rx - 3, wcy + 7)], fill=label_col)
-        draw.rectangle((rx + 9, wcy - 7, rx + 13, wcy + 7), fill=label_col)
+        rx = wcx + 248
+        draw.polygon([(rx - 28, wcy - 14), (rx - 8, wcy), (rx - 28, wcy + 14)], fill=label_col)
+        draw.polygon([(rx - 6, wcy - 14), (rx + 14, wcy), (rx - 6, wcy + 14)], fill=label_col)
+        draw.rectangle((rx + 18, wcy - 14, rx + 26, wcy + 14), fill=label_col)
 
         # Left Prev glyph
-        lx = wcx - 126
-        draw.rectangle((lx - 13, wcy - 7, lx - 9, wcy + 7), fill=label_col)
-        draw.polygon([(lx - 7, wcy), (lx + 3, wcy - 7), (lx + 3, wcy + 7)], fill=label_col)
-        draw.polygon([(lx + 4, wcy), (lx + 14, wcy - 7), (lx + 14, wcy + 7)], fill=label_col)
+        lx = wcx - 248
+        draw.rectangle((lx - 26, wcy - 14, lx - 18, wcy + 14), fill=label_col)
+        draw.polygon([(lx - 14, wcy), (lx + 6, wcy - 14), (lx + 6, wcy + 14)], fill=label_col)
+        draw.polygon([(lx + 8, wcy), (lx + 28, wcy - 14), (lx + 28, wcy + 14)], fill=label_col)
 
-        # Center Select button (#A3265B) + chrome collar
-        draw.ellipse((wcx - inner_r - 2, wcy - inner_r - 2, wcx + inner_r + 2, wcy + inner_r + 2), fill=(241, 245, 249, 255))
-        draw.ellipse((wcx - inner_r + 2, wcy - inner_r + 2, wcx + inner_r - 2, wcy + inner_r - 2), fill=(163, 38, 91, 255))
-        # Subtle top specular arc on center button
-        draw.arc((wcx - inner_r + 6, wcy - inner_r + 6, wcx + inner_r - 6, wcy + inner_r - 6), 205, 335, fill=(255, 210, 232, 110), width=3)
+        # 4. Domed 3D Center Select button + chrome collar
+        draw.ellipse(
+            (wcx - inner_r - 5, wcy - inner_r - 5, wcx + inner_r + 5, wcy + inner_r + 5),
+            fill=(241, 245, 249, 255),
+            outline=(148, 163, 184, 220),
+            width=3,
+        )
+        if np is not None:
+            cy_g, cx_g = np.mgrid[0 : inner_r * 2 + 2, 0 : inner_r * 2 + 2].astype(np.float32)
+            cdx = (cx_g - inner_r) / inner_r
+            cdy = (cy_g - inner_r) / inner_r
+            cd = np.sqrt(cdx * cdx + cdy * cdy)
+            # Soft concave/domed metallic berry shading
+            dome = 1.0 - 0.20 * (cdx * 0.55 + cdy * 0.70) - 0.12 * (cd ** 2)
+            br = np.clip(182.0 * dome, 0, 255)
+            bg = np.clip(42.0 * dome, 0, 255)
+            bb = np.clip(104.0 * dome, 0, 255)
+            b_alpha = np.where(cd <= 0.97, 255, 0).astype(np.uint8)
+            btn_arr = np.stack([br, bg, bb, b_alpha], axis=-1).astype(np.uint8)
+            img.alpha_composite(Image.fromarray(btn_arr, mode="RGBA"), (wcx - inner_r, wcy - inner_r))
+        else:
+            draw.ellipse(
+                (wcx - inner_r + 4, wcy - inner_r + 4, wcx + inner_r - 4, wcy + inner_r - 4),
+                fill=(163, 38, 91, 255),
+            )
 
-        return img
+        draw.arc(
+            (wcx - inner_r + 12, wcy - inner_r + 12, wcx + inner_r - 12, wcy + inner_r - 12),
+            205,
+            335,
+            fill=(255, 214, 236, 125),
+            width=5,
+        )
+
+        # Downsample 2x -> 1x with Lanczos for silky anti-aliasing
+        return img.resize((484, 812), Image.Resampling.LANCZOS)
 
     def _build_backplate_texture(self) -> Image.Image:
-        """Pre-render the Mirror Chrome Backplate with engraved addrianpod Y2K details."""
-        w, h = 484, 812
-        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        """Pre-render a 2x supersampled Mirror Chrome Backplate with engraved addrianpod details."""
+        sw, sh = 968, 1624
+        if np is not None:
+            yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            nx = xx / (sw - 1)
+            ny = yy / (sh - 1)
+            # Diagonal metallic chrome studio reflection bands
+            diag = nx * 0.65 + ny * 0.45
+            tone = 216.0 + 30.0 * np.sin(diag * math.pi * 2.1) - 18.0 * np.abs(nx - 0.5)
+            r = np.clip(tone, 0, 255)
+            g = np.clip(tone + 3.0, 0, 255)
+            b = np.clip(tone + 10.0, 0, 255)
+            chrome_arr = np.stack([r, g, b, np.full_like(r, 255.0)], axis=-1).astype(np.uint8)
+            chrome_tex = Image.fromarray(chrome_arr, mode="RGBA")
+        else:
+            chrome_tex = Image.new("RGBA", (sw, sh), (226, 232, 240, 255))
+
+        mask = Image.new("L", (sw, sh), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((6, 6, sw - 7, sh - 7), radius=108, fill=255)
+        img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        img.paste(chrome_tex, (0, 0), mask)
+
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle((6, 6, sw - 7, sh - 7), radius=108, outline=(248, 250, 252, 255), width=6)
+        draw.rounded_rectangle((14, 14, sw - 15, sh - 15), radius=101, outline=(148, 163, 184, 150), width=3)
+
+        # Diagonal specular chrome gleam
+        sheen = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        ImageDraw.Draw(sheen).polygon([(40, 250), (390, 20), (690, 20), (40, 520)], fill=(255, 255, 255, 92))
+        sheen_clipped = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        sheen_clipped.paste(sheen, (0, 0), mask)
+        img = Image.alpha_composite(img, sheen_clipped)
         draw = ImageDraw.Draw(img)
 
-        draw.rounded_rectangle((4, 4, w - 5, h - 5), radius=54, fill=(226, 232, 240, 255), outline=(248, 250, 252, 255), width=4)
-        for y in range(18, h - 18, 3):
-            t = y / h
-            tone = int(244 - 24 * math.sin(t * math.pi))
-            draw.line((16, y, w - 16, y), fill=(tone, tone + 2, min(255, tone + 8), 255), width=1)
+        engrave = (71, 85, 105, 175)
+        draw.ellipse((sw // 2 - 68, 400, sw // 2 + 68, 536), outline=engrave, width=7)
+        draw.ellipse((sw // 2 - 22, 446, sw // 2 + 22, 490), fill=engrave)
 
-        # Chrome shine diagonal stripe
-        draw.polygon([(30, 120), (190, 20), (350, 20), (30, 260)], fill=(255, 255, 255, 95))
+        f_title = _load_ttf("Silkscreen-Bold.ttf", 60)
+        f_sub = _load_ttf("JetBrainsMono-Regular.ttf", 34)
+        f_spec = _load_ttf("JetBrainsMono-Bold.ttf", 40)
+        f_foot = _load_ttf("JetBrainsMono-Regular.ttf", 26)
 
-        engrave = (71, 85, 105, 165)
-        draw.ellipse((w // 2 - 34, 200, w // 2 + 34, 268), outline=engrave, width=4)
-        draw.ellipse((w // 2 - 11, 223, w // 2 + 11, 245), fill=engrave)
+        draw.text((sw // 2, 630), "addrianpod", font=f_title, fill=engrave, anchor="mm")
+        draw.text((sw // 2, 710), "HI-RES LOSSLESS AUDIO", font=f_sub, fill=(71, 85, 105, 138), anchor="mm")
+        draw.text((sw // 2, 1250), "128GB · 24-BIT / 96KHZ", font=f_spec, fill=(71, 85, 105, 155), anchor="mm")
+        draw.text((sw // 2, 1344), "DESIGNED IN Y2K SPIRIT · SAKURA EDITION", font=f_foot, fill=(71, 85, 105, 138), anchor="mm")
 
-        f_title = _load_ttf("Silkscreen-Bold.ttf", 30)
-        f_sub = _load_ttf("JetBrainsMono-Regular.ttf", 17)
-        f_spec = _load_ttf("JetBrainsMono-Bold.ttf", 20)
-        f_foot = _load_ttf("JetBrainsMono-Regular.ttf", 13)
-
-        draw.text((w // 2, 315), "addrianpod", font=f_title, fill=engrave, anchor="mm")
-        draw.text((w // 2, 355), "HI-RES LOSSLESS AUDIO", font=f_sub, fill=(71, 85, 105, 130), anchor="mm")
-        draw.text((w // 2, 625), "128GB · 24-BIT / 96KHZ", font=f_spec, fill=(71, 85, 105, 145), anchor="mm")
-        draw.text((w // 2, 672), "DESIGNED IN Y2K SPIRIT · SAKURA EDITION", font=f_foot, fill=(71, 85, 105, 130), anchor="mm")
-        return img
+        return img.resize((484, 812), Image.Resampling.LANCZOS)
 
     def sync_state(self, os_state: dict[str, Any], tracks: list[dict[str, Any]]) -> None:
         self.os_state = os_state
@@ -345,7 +500,6 @@ class IPodCanvasView:
         cp = math.cos(self.current_pitch)
         sp = math.sin(self.current_pitch)
 
-        # Rotate around Y (yaw), then X (pitch)
         x1 = x * cy + z * sy
         z1 = -x * sy + z * cy
         y2 = y * cp - z1 * sp
@@ -358,12 +512,12 @@ class IPodCanvasView:
         return px, py, z2
 
     def _screen_to_ipod_local(self, cx: float, cy: float) -> Optional[tuple[float, float]]:
-        """Approximate inverse projection onto the front face (z = 0.25) when front-facing."""
+        """Approximate inverse projection onto the front face (z = 0.23) when front-facing."""
         if math.cos(self.current_yaw) <= 0.12:
             return None
-        p_center = self._project_point(0.0, 0.0, 0.25)
-        p_right = self._project_point(1.0, 0.0, 0.25)
-        p_top = self._project_point(0.0, 1.0, 0.25)
+        p_center = self._project_point(0.0, 0.0, 0.23)
+        p_right = self._project_point(1.0, 0.0, 0.23)
+        p_top = self._project_point(0.0, 1.0, 0.23)
         ux = p_right[0] - p_center[0]
         uy = p_right[1] - p_center[1]
         vx = p_top[0] - p_center[0]
@@ -513,7 +667,6 @@ class IPodCanvasView:
         wpt = self._get_wheel_hit_local(float(event.x), float(event.y))
         if wpt is None:
             return
-        # Windows reports delta in multiples of 120; touchpad smooth scroll can be smaller
         delta = -float(event.delta)
         self._process_wheel_scroll_delta(delta * 0.35)
 
@@ -558,13 +711,23 @@ class IPodCanvasView:
         else:
             frame = Image.new("RGB", (w, h), (27, 19, 32))
 
-        draw = ImageDraw.Draw(frame, "RGBA")
         hw = self.BODY_W * 0.5
         hh = self.BODY_H * 0.5
-        z_front = 0.25
-        z_back = -0.25
+        z_front = 0.23
+        z_back = -0.23
 
-        # Project front & back corners for 3D box depth and side bevels
+        # 1. Soft Gaussian-blurred rounded drop shadow behind the iPod
+        sh_pad_u = (44 / 484) * self.BODY_W
+        sh_pad_v = (44 / 812) * self.BODY_H
+        sh_quad_3d = [
+            (-hw - sh_pad_u, hh + sh_pad_v, z_back - 0.16),
+            (hw + sh_pad_u, hh + sh_pad_v, z_back - 0.16),
+            (hw + sh_pad_u, -hh - sh_pad_v, z_back - 0.16),
+            (-hw - sh_pad_u, -hh - sh_pad_v, z_back - 0.16),
+        ]
+        sh_pts = [self._project_point(x + 0.10, y - 0.12, z) for (x, y, z) in sh_quad_3d]
+        self._paste_perspective_face(frame, self._shadow_tex, [(p[0], p[1]) for p in sh_pts])
+
         front_corners = [
             self._project_point(-hw, hh, z_front),
             self._project_point(hw, hh, z_front),
@@ -578,101 +741,103 @@ class IPodCanvasView:
             self._project_point(-hw, -hh, z_back),
         ]
 
-        # Soft ambient drop shadow beneath the floating iPod
-        sh_pts = [(p[0] + 18, p[1] + 24) for p in back_corners]
-        draw.polygon([(p[0], p[1]) for p in sh_pts], fill=(16, 6, 20, 95))
-
         facing_front = math.cos(self.current_yaw) >= 0.0
 
-        # Draw visible 3D side extrusions (back half chrome, front half anodized pink)
-        sides = [
-            (0, 1, (226, 232, 240, 255), (174, 62, 112, 255)),  # Top
-            (2, 3, (203, 213, 225, 255), (146, 44, 91, 255)),   # Bottom
-            (1, 2, (241, 245, 249, 255), (166, 56, 106, 255)),  # Right
-            (3, 0, (203, 213, 225, 255), (186, 70, 122, 255)),  # Left
-        ]
-        for i1, i2, chrome_col, pink_col in sides:
-            z_avg = (front_corners[i1][2] + front_corners[i2][2] + back_corners[i1][2] + back_corners[i2][2]) * 0.25
-            if z_avg >= -0.05 or abs(math.sin(self.current_yaw)) > 0.08 or abs(math.sin(self.current_pitch)) > 0.08:
-                m1 = (
-                    (front_corners[i1][0] + back_corners[i1][0]) * 0.5,
-                    (front_corners[i1][1] + back_corners[i1][1]) * 0.5,
+        # 2. True rounded-perimeter 3D side extrusion (zero rectangular corner spikes)
+        if abs(math.sin(self.current_yaw)) > 0.015 or abs(math.sin(self.current_pitch)) > 0.015:
+            draw = ImageDraw.Draw(frame, "RGBA")
+            f_ring = [self._project_point(px, py, z_front) for (px, py) in self._perimeter]
+            m_ring = [self._project_point(px, py, 0.0) for (px, py) in self._perimeter]
+            b_ring = [self._project_point(px, py, z_back) for (px, py) in self._perimeter]
+
+            segs: list[tuple[float, int, int]] = []
+            n_pts = len(self._perimeter)
+            for i in range(n_pts):
+                j = (i + 1) % n_pts
+                z_avg = (f_ring[i][2] + f_ring[j][2] + b_ring[i][2] + b_ring[j][2]) * 0.25
+                segs.append((z_avg, i, j))
+            segs.sort(key=lambda item: item[0])
+
+            for _z, i, j in segs:
+                nx = self._perimeter[i][0] + self._perimeter[j][0]
+                ny = self._perimeter[i][1] + self._perimeter[j][1]
+                light = max(0.68, min(1.18, 0.94 - 0.14 * (nx / hw) + 0.14 * (ny / hh)))
+                pink_col = (
+                    min(255, int(172 * light)),
+                    min(255, int(58 * light)),
+                    min(255, int(108 * light)),
+                    255,
                 )
-                m2 = (
-                    (front_corners[i2][0] + back_corners[i2][0]) * 0.5,
-                    (front_corners[i2][1] + back_corners[i2][1]) * 0.5,
-                )
+                chrome_v = max(175, min(248, int(218 * light)))
+                chrome_col = (chrome_v, min(255, chrome_v + 4), min(255, chrome_v + 12), 255)
                 draw.polygon(
                     [
-                        (back_corners[i1][0], back_corners[i1][1]),
-                        (back_corners[i2][0], back_corners[i2][1]),
-                        m2,
-                        m1,
+                        (b_ring[i][0], b_ring[i][1]),
+                        (b_ring[j][0], b_ring[j][1]),
+                        (m_ring[j][0], m_ring[j][1]),
+                        (m_ring[i][0], m_ring[i][1]),
                     ],
                     fill=chrome_col,
                 )
                 draw.polygon(
                     [
-                        m1,
-                        m2,
-                        (front_corners[i2][0], front_corners[i2][1]),
-                        (front_corners[i1][0], front_corners[i1][1]),
+                        (m_ring[i][0], m_ring[i][1]),
+                        (m_ring[j][0], m_ring[j][1]),
+                        (f_ring[j][0], f_ring[j][1]),
+                        (f_ring[i][0], f_ring[i][1]),
                     ],
                     fill=pink_col,
                 )
 
-        # Top edge hold switch & headphone jack when tilted downward
-        if math.sin(self.current_pitch) > 0.06:
-            hs1 = self._project_point(-0.72, hh + 0.03, 0.02)
-            hs2 = self._project_point(-0.40, hh + 0.03, 0.02)
-            draw.line((hs1[0], hs1[1], hs2[0], hs2[1]), fill=(91, 12, 46, 255), width=6)
-            jk = self._project_point(0.54, hh + 0.03, -0.02)
-            draw.ellipse((jk[0] - 8, jk[1] - 5, jk[0] + 8, jk[1] + 5), fill=(31, 18, 27, 255), outline=(226, 232, 240, 255), width=2)
+            # Top Hold switch & headphone jack when tilted forward
+            if math.sin(self.current_pitch) > 0.06:
+                hs1 = self._project_point(-0.72, hh + 0.02, 0.02)
+                hs2 = self._project_point(-0.40, hh + 0.02, 0.02)
+                draw.line((hs1[0], hs1[1], hs2[0], hs2[1]), fill=(91, 12, 46, 255), width=6)
+                jk = self._project_point(0.54, hh + 0.02, -0.02)
+                draw.ellipse(
+                    (jk[0] - 8, jk[1] - 5, jk[0] + 8, jk[1] + 5),
+                    fill=(31, 18, 27, 255),
+                    outline=(226, 232, 240, 255),
+                    width=2,
+                )
 
-        # Bottom 30-pin dock port with gold contacts when tilted upward
-        if math.sin(self.current_pitch) < -0.06:
-            d1 = self._project_point(-0.42, -hh - 0.03, -0.02)
-            d2 = self._project_point(0.42, -hh - 0.03, -0.02)
-            draw.line((d1[0], d1[1], d2[0], d2[1]), fill=(226, 232, 240, 255), width=9)
-            draw.line((d1[0] + 4, d1[1], d2[0] - 4, d2[1]), fill=(31, 18, 27, 255), width=5)
-            draw.line((d1[0] + 10, d1[1], d2[0] - 10, d2[1]), fill=(253, 230, 138, 255), width=2)
+            # Bottom 30-pin dock port with gold contacts when tilted upward
+            if math.sin(self.current_pitch) < -0.06:
+                d1 = self._project_point(-0.42, -hh - 0.02, -0.02)
+                d2 = self._project_point(0.42, -hh - 0.02, -0.02)
+                draw.line((d1[0], d1[1], d2[0], d2[1]), fill=(226, 232, 240, 255), width=9)
+                draw.line((d1[0] + 4, d1[1], d2[0] - 4, d2[1]), fill=(31, 18, 27, 255), width=5)
+                draw.line((d1[0] + 10, d1[1], d2[0] - 10, d2[1]), fill=(253, 230, 138, 255), width=2)
 
-        # Composite front or backplate face using perspective transform
+        # 3. Composite front or backplate face using perspective transform
         if facing_front:
             body_tex = self._front_tex.copy()
-            # Composite live 512x384 LCD onto the front bezel before perspective transform
             if self.os_state is not None:
                 bars = self.get_spectrum_bars()
                 lcd_img = self.lcd_renderer.render(self.os_state, self.tracks, bars, elapsed_sec)
                 lcd_scaled = lcd_img.resize((392, 294), Image.Resampling.BILINEAR)
-                # Screen center at (242, 210) => top-left (46, 63)
                 body_tex.paste(lcd_scaled, (46, 63))
-                # Delicate diagonal glass sheen across LCD
-                sheen = Image.new("RGBA", (392, 294), (0, 0, 0, 0))
-                ImageDraw.Draw(sheen).polygon([(0, 0), (240, 0), (60, 294), (0, 294)], fill=(255, 255, 255, 30))
-                body_tex.alpha_composite(sheen, (46, 63))
+                body_tex.alpha_composite(self._lcd_sheen, (46, 63))
 
-            # Tactile click-wheel glow & center hover glow
             if self.wheel_glow_strength > 0.03 or self.center_hover_glow > 0.03:
                 glow = Image.new("RGBA", body_tex.size, (0, 0, 0, 0))
                 gd = ImageDraw.Draw(glow)
                 if self.wheel_glow_strength > 0.03:
-                    a = int(145 * min(1.0, self.wheel_glow_strength))
-                    gd.ellipse((242 - 170, 574 - 170, 242 + 170, 574 + 170), outline=(219, 39, 119, a), width=7)
-                c_alpha = int(130 * min(1.0, self.center_hover_glow + self.wheel_glow_strength * 0.45))
+                    a = int(125 * min(1.0, self.wheel_glow_strength))
+                    gd.ellipse((242 - 169, 574 - 169, 242 + 169, 574 + 169), outline=(236, 72, 153, a), width=6)
+                c_alpha = int(115 * min(1.0, self.center_hover_glow + self.wheel_glow_strength * 0.40))
                 if c_alpha > 4:
                     gd.ellipse((242 - 58, 574 - 58, 242 + 58, 574 + 58), fill=(244, 114, 182, c_alpha))
                 body_tex = Image.alpha_composite(body_tex, glow)
 
-            # Subtle lighting shading based on tilt
-            lit = 0.94 + 0.10 * math.cos(self.current_yaw) - 0.06 * math.sin(self.current_pitch)
-            if abs(lit - 1.0) > 0.02:
-                body_tex = ImageEnhance.Brightness(body_tex).enhance(max(0.7, min(1.15, lit)))
+            lit = 0.96 + 0.07 * math.cos(self.current_yaw) - 0.05 * math.sin(self.current_pitch)
+            if abs(lit - 1.0) > 0.025:
+                body_tex = ImageEnhance.Brightness(body_tex).enhance(max(0.75, min(1.12, lit)))
 
             quad = [(p[0], p[1]) for p in front_corners]
         else:
             body_tex = self._back_tex
-            # Backplate corner order reversed horizontally so engraving reads properly
             quad = [
                 (back_corners[1][0], back_corners[1][1]),
                 (back_corners[0][0], back_corners[0][1]),

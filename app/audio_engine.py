@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import math
 import os
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -16,7 +16,7 @@ import wave
 
 import pygame
 
-from app.audio_inspector import subprocess_hidden_kwargs
+from app.audio_inspector import find_ffmpeg_exe, subprocess_hidden_kwargs
 from app.settings import DATA_DIR
 from app.storage import TrackRecord
 
@@ -39,16 +39,22 @@ class DesktopAudioEngine:
 
         self._lock = threading.RLock()
         self._mixer_ready = False
+        self.has_real_audio = False
         self._click_sound: Optional[pygame.mixer.Sound] = None
+        self.clicker_wav_bytes: bytes = self._synthesize_clicker_wav()
 
         self.desired_volume = 0.78
         self.current_track_id: Optional[str] = None
         self._loaded_path: Optional[str] = None
+        self._seek_buf: Optional[io.BytesIO] = None
+        self._playable_paths: dict[str, str] = {}
         self._duration_sec = 0.0
         self._play_offset_sec = 0.0
         self._is_playing = False
         self._is_paused = False
         self._ended_emitted = False
+        self.seek_seq = 0
+        self.click_seq = 0
 
         # PCM waveform cache for accurate 12-band FFT visualization
         self._pcm_samples: Any = None
@@ -61,14 +67,27 @@ class DesktopAudioEngine:
         if self._mixer_ready:
             return
         os.environ.setdefault("SDL_NO_SIGNAL_HANDLERS", "1")
-        for driver in (None, "dummy"):
+        if os.name == "nt":
+            drivers: tuple[Optional[str], ...] = (None, "directsound", "winmm", "dummy")
+        else:
+            drivers = (None, "dummy")
+            if not os.environ.get("SDL_AUDIODRIVER"):
+                try:
+                    cards = Path("/proc/asound/cards")
+                    if not cards.is_file() or "no soundcards" in cards.read_text(errors="ignore"):
+                        drivers = ("dummy",)
+                except Exception:
+                    pass
+
+        for driver in drivers:
             try:
                 if driver:
                     os.environ["SDL_AUDIODRIVER"] = driver
-                pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=512)
+                pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=1024)
                 pygame.mixer.music.set_volume(self.desired_volume)
                 self._click_sound = self._build_clicker_sound()
                 self._mixer_ready = True
+                self.has_real_audio = os.environ.get("SDL_AUDIODRIVER") != "dummy"
                 return
             except Exception:
                 try:
@@ -76,26 +95,41 @@ class DesktopAudioEngine:
                 except Exception:
                     pass
 
+    def _synthesize_clicker_pcm(self) -> bytes:
+        """Generate crisp Y2K piezo clicker PCM (1900Hz -> 520Hz triangle wave, 44.1kHz stereo)."""
+        sample_rate = 44100
+        count = int(sample_rate * 0.018)
+        buf = bytearray()
+        phase = 0.0
+        for i in range(count):
+            t = i / sample_rate
+            freq = 1900.0 * ((520.0 / 1900.0) ** min(1.0, t / 0.014))
+            phase += 2.0 * math.pi * freq / sample_rate
+            tri = 2.0 * abs(2.0 * ((phase / (2.0 * math.pi)) % 1.0) - 1.0) - 1.0
+            env = 0.14 * ((0.001 / 0.14) ** min(1.0, t / 0.016))
+            val = max(-32767, min(32767, int(tri * env * 32767)))
+            buf.extend(struct.pack("<hh", val, val))
+        return bytes(buf)
+
+    def _synthesize_clicker_wav(self) -> bytes:
+        pcm = self._synthesize_clicker_pcm()
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(44100)
+            wf.writeframes(pcm)
+        return out.getvalue()
+
     def _build_clicker_sound(self) -> Optional[pygame.mixer.Sound]:
-        """Synthesize the crisp Y2K piezo clicker tick (1900Hz -> 520Hz triangle wave)."""
         try:
-            sample_rate = 44100
-            count = int(sample_rate * 0.018)
-            buf = bytearray()
-            phase = 0.0
-            for i in range(count):
-                t = i / sample_rate
-                freq = 1900.0 * ((520.0 / 1900.0) ** min(1.0, t / 0.014))
-                phase += 2.0 * math.pi * freq / sample_rate
-                tri = 2.0 * abs(2.0 * ((phase / (2.0 * math.pi)) % 1.0) - 1.0) - 1.0
-                env = 0.14 * ((0.001 / 0.14) ** min(1.0, t / 0.016))
-                val = max(-32767, min(32767, int(tri * env * 32767)))
-                buf.extend(struct.pack("<hh", val, val))
-            return pygame.mixer.Sound(buffer=bytes(buf))
+            pcm = self._synthesize_clicker_pcm()
+            return pygame.mixer.Sound(buffer=pcm)
         except Exception:
             return None
 
     def play_clicker_tick(self) -> None:
+        self.click_seq += 1
         if self._click_sound is not None:
             try:
                 self._click_sound.play()
@@ -116,18 +150,20 @@ class DesktopAudioEngine:
             raise FileNotFoundError(f"Audio file missing: {src}")
 
         ext = src.suffix.lower()
-        # Native SDL_mixer formats work directly; M4A/ALAC/AAC/AIFF/OPUS/WEBM benefit from WAV caching via ffmpeg
+        # Native SDL_mixer formats work directly; M4A/ALAC/AAC/AIFF/OPUS/WEBM decode to cached WAV
         native_ok = ext in (".wav", ".ogg", ".flac", ".mp3")
         cached_wav = self.cache_dir / f"{track.id}.wav"
 
         if not native_ok:
             if cached_wav.is_file() and cached_wav.stat().st_size > 1024:
+                self._playable_paths[track.id] = str(cached_wav)
                 return str(cached_wav)
-            if shutil.which("ffmpeg"):
+            ffmpeg_exe = find_ffmpeg_exe()
+            if ffmpeg_exe:
                 tmp_wav = self.cache_dir / f"{track.id}.tmp.wav"
                 res = subprocess.run(
                     [
-                        "ffmpeg",
+                        ffmpeg_exe,
                         "-y",
                         "-loglevel",
                         "error",
@@ -148,12 +184,23 @@ class DesktopAudioEngine:
                 )
                 if res.returncode == 0 and tmp_wav.is_file():
                     tmp_wav.replace(cached_wav)
+                    self._playable_paths[track.id] = str(cached_wav)
                     return str(cached_wav)
                 if tmp_wav.exists():
                     tmp_wav.unlink(missing_ok=True)
             raise RuntimeError(f"FFmpeg is needed to decode {ext.upper()} files on this system.")
 
+        self._playable_paths[track.id] = str(src)
         return str(src)
+
+    def get_track_audio_file(self, track_id: str) -> Optional[str]:
+        cached = self.cache_dir / f"{track_id}.wav"
+        if cached.is_file() and cached.stat().st_size > 1024:
+            return str(cached)
+        path = self._playable_paths.get(track_id)
+        if path and os.path.isfile(path):
+            return path
+        return None
 
     def _load_spectrum_waveform(self, track: TrackRecord, playable_path: str) -> None:
         """Decode low-rate mono PCM in background for real-time 12-band FFT bars."""
@@ -166,13 +213,14 @@ class DesktopAudioEngine:
                 wav_path = playable_path
                 temp_file: Optional[str] = None
                 if not wav_path.lower().endswith(".wav"):
-                    if not shutil.which("ffmpeg"):
+                    ffmpeg_exe = find_ffmpeg_exe()
+                    if not ffmpeg_exe:
                         return
                     fd, temp_file = tempfile.mkstemp(suffix=".wav")
                     os.close(fd)
                     res = subprocess.run(
                         [
-                            "ffmpeg",
+                            ffmpeg_exe,
                             "-y",
                             "-loglevel",
                             "error",
@@ -233,9 +281,11 @@ class DesktopAudioEngine:
         with self._lock:
             self.current_track_id = track.id
             self._loaded_path = playable_path
+            self._seek_buf = None
             self._duration_sec = float(track.duration or 0.0)
             self._play_offset_sec = 0.0
             self._ended_emitted = False
+            self.seek_seq += 1
 
             pygame.mixer.music.load(playable_path)
             pygame.mixer.music.set_volume(self.desired_volume)
@@ -261,18 +311,77 @@ class DesktopAudioEngine:
                     self._is_playing = True
                     self._is_paused = False
                 elif self._loaded_path:
-                    pygame.mixer.music.play(loops=0, start=max(0.0, self._play_offset_sec))
-                    self._is_playing = True
-                    self._is_paused = False
+                    self._play_from_offset(self._play_offset_sec, start_paused=False)
 
     def stop(self) -> None:
         with self._lock:
             if self._mixer_ready:
                 pygame.mixer.music.stop()
+            self._seek_buf = None
             self._is_playing = False
             self._is_paused = False
             self._play_offset_sec = 0.0
             self._ended_emitted = False
+
+    def _play_from_offset(self, target: float, *, start_paused: bool) -> None:
+        if not self._loaded_path:
+            return
+        if target <= 0.02:
+            self._seek_buf = None
+            pygame.mixer.music.load(self._loaded_path)
+            pygame.mixer.music.set_volume(self.desired_volume)
+            pygame.mixer.music.play(loops=0, start=0.0)
+            if start_paused:
+                pygame.mixer.music.pause()
+                self._is_playing = False
+                self._is_paused = True
+            else:
+                self._is_playing = True
+                self._is_paused = False
+            return
+
+        # Sample-accurate WAV slice for SDL_mixer (since SDL_mixer ignores start= on WAV files)
+        if self._loaded_path.lower().endswith(".wav"):
+            with wave.open(self._loaded_path, "rb") as src_wf:
+                sr = src_wf.getframerate()
+                ch = src_wf.getnchannels()
+                sw = src_wf.getsampwidth()
+                total_frames = src_wf.getnframes()
+                start_frame = max(0, min(total_frames - 1, int(target * sr)))
+                src_wf.setpos(start_frame)
+                rem_frames = src_wf.readframes(max(1, total_frames - start_frame))
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as dst_wf:
+                dst_wf.setnchannels(ch)
+                dst_wf.setsampwidth(sw)
+                dst_wf.setframerate(sr)
+                dst_wf.writeframes(rem_frames)
+            buf.seek(0)
+            self._seek_buf = buf
+            pygame.mixer.music.load(buf, "wav")
+            pygame.mixer.music.set_volume(self.desired_volume)
+            pygame.mixer.music.play()
+            if start_paused:
+                pygame.mixer.music.pause()
+                self._is_playing = False
+                self._is_paused = True
+            else:
+                self._is_playing = True
+                self._is_paused = False
+            return
+
+        try:
+            pygame.mixer.music.play(loops=0, start=target)
+        except Exception:
+            pygame.mixer.music.play()
+            pygame.mixer.music.set_pos(target)
+        if start_paused:
+            pygame.mixer.music.pause()
+            self._is_playing = False
+            self._is_paused = True
+        else:
+            self._is_playing = True
+            self._is_paused = False
 
     def seek_to(self, seconds: float) -> None:
         with self._lock:
@@ -283,28 +392,16 @@ class DesktopAudioEngine:
                 target = min(self._duration_sec, target)
             self._play_offset_sec = target
             self._ended_emitted = False
+            self.seek_seq += 1
+            was_playing = self._is_playing
             try:
-                pygame.mixer.music.play(loops=0, start=target)
-                if not self._is_playing:
-                    pygame.mixer.music.pause()
-                    self._is_paused = True
-                else:
-                    self._is_paused = False
+                self._play_from_offset(target, start_paused=not was_playing)
             except Exception:
-                # Some MP3/OGG encoders reject arbitrary start offset; fall back to set_pos
-                try:
-                    pygame.mixer.music.play()
-                    pygame.mixer.music.set_pos(target)
-                    if not self._is_playing:
-                        pygame.mixer.music.pause()
-                except Exception:
-                    pass
+                pass
 
     def get_current_time(self) -> float:
         with self._lock:
-            if not self._mixer_ready:
-                return self._play_offset_sec
-            if not self._is_playing:
+            if not self._mixer_ready or not self._is_playing:
                 return self._play_offset_sec
             pos_ms = pygame.mixer.music.get_pos()
             if pos_ms < 0:
@@ -313,6 +410,18 @@ class DesktopAudioEngine:
             if self._duration_sec > 0:
                 cur = min(self._duration_sec, cur)
             return cur
+
+    def get_preview_audio_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "trackId": self.current_track_id,
+                "isPlaying": self._is_playing,
+                "currentTime": round(self.get_current_time(), 3),
+                "duration": round(self._duration_sec, 3),
+                "volume": round(self.desired_volume, 3),
+                "seekSeq": self.seek_seq,
+                "clickSeq": self.click_seq,
+            }
 
     def poll(self) -> None:
         """Called periodically from the UI loop to emit time updates and track-end events."""
@@ -376,6 +485,7 @@ class DesktopAudioEngine:
         return bars
 
     def clear_track_cache(self, track_id: str) -> None:
+        self._playable_paths.pop(track_id, None)
         cached = self.cache_dir / f"{track_id}.wav"
         if cached.exists():
             try:

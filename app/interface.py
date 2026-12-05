@@ -524,11 +524,18 @@ class AddrianPodWindow:
         self.library_list_frame.pack(fill="x")
 
     def _build_bottom_dock(self) -> None:
-        self.dock_wrapper = tk.Frame(self.root, bg="#1B1320")
-        self.dock_wrapper.place(relx=0.5, rely=1.0, y=-12, anchor="s")
+        self.dock_panel = tk.Frame(
+            self.root,
+            bg="#FFFFFF",
+            highlightbackground="#EBD8E5",
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        self.dock_panel.place(relx=0.5, rely=1.0, y=-12, anchor="s")
 
         self.dock_collapse_btn = tk.Button(
-            self.dock_wrapper,
+            self.root,
             text="⌄ Hide Controls",
             command=self._toggle_dock,
             bg="#FFFFFF",
@@ -543,17 +550,7 @@ class AddrianPodWindow:
             pady=3,
             cursor="hand2",
         )
-        self.dock_collapse_btn.pack(pady=(0, 6))
-
-        self.dock_panel = tk.Frame(
-            self.dock_wrapper,
-            bg="#FFFFFF",
-            highlightbackground="#EBD8E5",
-            highlightthickness=1,
-            padx=10,
-            pady=6,
-        )
-        self.dock_panel.pack()
+        self.dock_collapse_btn.place(relx=0.5, rely=1.0, y=-62, anchor="s")
 
         # Backdrop tabs
         bg_box = tk.Frame(self.dock_panel, bg="#FAF5F8", padx=3, pady=3)
@@ -760,11 +757,13 @@ class AddrianPodWindow:
     def _toggle_dock(self) -> None:
         self.dock_collapsed = not self.dock_collapsed
         if self.dock_collapsed:
-            self.dock_panel.pack_forget()
+            self.dock_panel.place_forget()
             self.dock_collapse_btn.configure(text="⌃ Show Controls")
+            self.dock_collapse_btn.place(relx=0.5, rely=1.0, y=-12, anchor="s")
         else:
-            self.dock_panel.pack()
+            self.dock_panel.place(relx=0.5, rely=1.0, y=-12, anchor="s")
             self.dock_collapse_btn.configure(text="⌄ Hide Controls")
+            self.dock_collapse_btn.place(relx=0.5, rely=1.0, y=-62, anchor="s")
 
     def _refresh_backdrop_tabs(self) -> None:
         for bid, btn in self.backdrop_btns.items():

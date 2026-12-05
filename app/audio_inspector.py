@@ -7,6 +7,8 @@ import io
 import json
 import math
 import os
+import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -47,6 +49,22 @@ def subprocess_hidden_kwargs() -> dict[str, object]:
     if os.name == "nt":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {}
+
+
+def find_ffmpeg_exe() -> Optional[str]:
+    """Locate ffmpeg from system PATH or the bundled imageio-ffmpeg Python wheel."""
+    on_path = shutil.which("ffmpeg")
+    if on_path:
+        return on_path
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.isfile(exe):
+            return exe
+    except Exception:
+        pass
+    return None
 
 
 def _parse_ieee80(data: bytes) -> float:
@@ -253,43 +271,75 @@ def _inspect_mp4_alac(data: bytes) -> Optional[AudioInspection]:
 
 
 def probe_with_ffprobe(audio_bytes: bytes, ext: str) -> tuple[float, int, int]:
-    """Use ffprobe when available to read exact duration, sample rate, and channels."""
+    """Read exact duration, sample rate, and channels via ffprobe or ffmpeg fallback."""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, f"probe{ext}")
         with open(path, "wb") as f:
             f.write(audio_bytes)
-        try:
-            res = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "quiet",
-                    "-print_format",
-                    "json",
-                    "-show_format",
-                    "-show_streams",
-                    path,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                **subprocess_hidden_kwargs(),
-            )
-            if res.returncode == 0:
-                info = json.loads(res.stdout)
-                dur = float(info.get("format", {}).get("duration", 0) or 0)
+        ffprobe_exe = shutil.which("ffprobe")
+        if ffprobe_exe:
+            try:
+                res = subprocess.run(
+                    [
+                        ffprobe_exe,
+                        "-v",
+                        "quiet",
+                        "-print_format",
+                        "json",
+                        "-show_format",
+                        "-show_streams",
+                        path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    **subprocess_hidden_kwargs(),
+                )
+                if res.returncode == 0:
+                    info = json.loads(res.stdout)
+                    dur = float(info.get("format", {}).get("duration", 0) or 0)
+                    sr = 44100
+                    ch = 2
+                    for st in info.get("streams", []):
+                        if st.get("codec_type") == "audio":
+                            sr = int(st.get("sample_rate") or 44100)
+                            ch = int(st.get("channels") or 2)
+                            if dur <= 0 and st.get("duration"):
+                                dur = float(st["duration"])
+                            break
+                    return round(dur, 3), sr, ch
+            except Exception:
+                pass
+
+        ffmpeg_exe = find_ffmpeg_exe()
+        if ffmpeg_exe:
+            try:
+                res = subprocess.run(
+                    [ffmpeg_exe, "-hide_banner", "-i", path],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    **subprocess_hidden_kwargs(),
+                )
+                txt = res.stderr or ""
+                dur = 0.0
                 sr = 44100
                 ch = 2
-                for st in info.get("streams", []):
-                    if st.get("codec_type") == "audio":
-                        sr = int(st.get("sample_rate") or 44100)
-                        ch = int(st.get("channels") or 2)
-                        if dur <= 0 and st.get("duration"):
-                            dur = float(st["duration"])
-                        break
-                return round(dur, 3), sr, ch
-        except Exception:
-            pass
+                dm = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", txt)
+                if dm:
+                    dur = int(dm.group(1)) * 3600 + int(dm.group(2)) * 60 + float(dm.group(3))
+                sm = re.search(r"Audio:.*?(\d+)\s*Hz,\s*(mono|stereo|\d+\s*channels)", txt, re.I)
+                if sm:
+                    sr = int(sm.group(1))
+                    ch_txt = sm.group(2).lower()
+                    if ch_txt == "mono":
+                        ch = 1
+                    elif ch_txt == "stereo":
+                        ch = 2
+                if dur > 0:
+                    return round(dur, 3), sr, ch
+            except Exception:
+                pass
     return 0.0, 44100, 2
 
 

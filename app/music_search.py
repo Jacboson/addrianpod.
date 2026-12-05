@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 
 from app.audio_inspector import (
     detect_image_mime,
+    find_ffmpeg_exe,
     inspect_audio_bytes,
     probe_with_ffprobe,
     subprocess_hidden_kwargs,
@@ -550,10 +551,11 @@ def _download_soundcloud_transcoding(transcoding_url: str) -> tuple[bytes, str]:
         audio_bytes = _http_get_bytes(stream_url, timeout=25.0)
         return audio_bytes, "track.mp3"
 
+    ffmpeg_exe = find_ffmpeg_exe() or "ffmpeg"
     with tempfile.TemporaryDirectory() as tmp:
         out_m4a = os.path.join(tmp, "track.m4a")
         res = subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", stream_url, "-vn", "-c:a", "copy", out_m4a],
+            [ffmpeg_exe, "-y", "-loglevel", "error", "-i", stream_url, "-vn", "-c:a", "copy", out_m4a],
             capture_output=True,
             text=True,
             timeout=35,
@@ -565,7 +567,7 @@ def _download_soundcloud_transcoding(transcoding_url: str) -> tuple[bytes, str]:
 
         out_mp3 = os.path.join(tmp, "track.mp3")
         res2 = subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", stream_url, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", out_mp3],
+            [ffmpeg_exe, "-y", "-loglevel", "error", "-i", stream_url, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", out_mp3],
             capture_output=True,
             text=True,
             timeout=35,
